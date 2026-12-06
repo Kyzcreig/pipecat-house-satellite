@@ -308,6 +308,15 @@ uint8_t pipecat_led_brightness() {
 // NVS replay at boot; read by pipecat_led_step() on core 1.
 static std::atomic<uint8_t> s_led_idle_off{0};
 
+// What the ring is rendering now (PIPECAT_LED_STATE_*, main.h). Written by the
+// boot splash and by pipecat_led_step() on core 1; read by GET /xvf/read
+// ?param=led_state through pipecat_xvf_read_diag(). Read-only from outside.
+static std::atomic<uint8_t> s_led_state{PIPECAT_LED_STATE_OFF};
+
+uint8_t pipecat_led_state() {
+  return s_led_state.load();
+}
+
 static esp_err_t led_brightness_save(uint8_t value) {
   nvs_handle_t nvs;
   esp_err_t ret = nvs_open(LED_NVS_NAMESPACE, NVS_READWRITE, &nvs);
@@ -1031,6 +1040,16 @@ esp_err_t pipecat_xvf_read_diag(const char *param, float *values,
     return ESP_ERR_INVALID_ARG;
   }
   *count = 0;
+  // led_state (t_f629abdd): ESP32-side, not an XMOS register; a load of the
+  // atomic the LED step writes. No write path and no NVS, like the table.
+  if (strcasecmp(param, "led_state") == 0) {
+    if (max_values < 1) {
+      return ESP_ERR_INVALID_SIZE;
+    }
+    values[0] = static_cast<float>(s_led_state.load());
+    *count = 1;
+    return ESP_OK;
+  }
   const DiagEntry *entry = nullptr;
   for (const auto &candidate : kDiagEntries) {
     if (strcasecmp(param, candidate.name) == 0) {
@@ -1690,6 +1709,27 @@ enum LedState {
 
 static LedState g_led_state = LED_OFF;
 
+// LedState -> the documented led_state readback code (main.h). LISTENING is
+// rendered like WAITING and is never chosen by pipecat_led_step() today.
+static uint8_t led_state_code(LedState st) {
+  switch (st) {
+    case LED_IDLE:
+      return PIPECAT_LED_STATE_IDLE;
+    case LED_LISTENING:
+    case LED_WAITING:
+      return PIPECAT_LED_STATE_WAITING;
+    case LED_THINKING:
+      return PIPECAT_LED_STATE_THINKING;
+    case LED_SPEAKING:
+      return PIPECAT_LED_STATE_SPEAKING;
+    case LED_CONVERSATION:
+      return PIPECAT_LED_STATE_CONVERSATION;
+    case LED_OFF:
+    default:
+      return PIPECAT_LED_STATE_OFF;
+  }
+}
+
 // --- Server-driven LED phase (Stage 2b) --------------------------------------
 // The server (ACE-AI) sends the authoritative voice-assistant phase over the
 // RTVI data channel (wake fired / thinking / speaking / idle), exactly like the
@@ -2005,6 +2045,7 @@ static void configure_xvf3800_dsp_profile() {
   // Boot rainbow splash: run the flowing-rainbow effect for a few seconds at
   // startup so "turning on" is clearly visible (matches ESPHome boot behavior).
   if (xvf3800_present) {
+    s_led_state.store(PIPECAT_LED_STATE_BOOT);
     const float bmax =
         s_led_brightness.load() / 255.0f;  // persisted level, loaded above
     const float step = 360.0f / XVF_LED_COUNT;
@@ -2025,6 +2066,7 @@ static void configure_xvf3800_dsp_profile() {
       vTaskDelay(pdMS_TO_TICKS(40));
     }
     xvf_led_fill(0x000000);
+    s_led_state.store(PIPECAT_LED_STATE_OFF);
     ESP_LOGI(LOG_TAG, "LED boot splash: rainbow done");
   }
 #endif
@@ -3184,6 +3226,7 @@ static void pipecat_led_step() {
     st = LED_OFF;
   }
   g_led_state = st;
+  s_led_state.store(led_state_code(st));
   led_render(st, led_beam);
 #endif
 }

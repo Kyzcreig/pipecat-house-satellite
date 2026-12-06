@@ -109,6 +109,18 @@ extern bool pipecat_xvf_param_self_persist(const char *param,
                                            float applied_value, esp_err_t *ret);
 // Live LED ring master brightness 0..255 (runtime, NVS-persisted).
 extern uint8_t pipecat_led_brightness();
+// led_state (t_f629abdd): READ-ONLY, GET /xvf/read?param=led_state. The state
+// the ring is rendering right now, as chosen by pipecat_led_step() AFTER the
+// led_idle_off mapping (so an idle ring with the knob at 1 reads OFF). Not a
+// tune param: POST /xvf/tune?param=led_state answers 404 unknown param.
+#define PIPECAT_LED_STATE_OFF 0           // dark (no peer, or idle + idle_off)
+#define PIPECAT_LED_STATE_IDLE 1          // connected idle rainbow
+#define PIPECAT_LED_STATE_WAITING 2       // wake fired, purple beam
+#define PIPECAT_LED_STATE_THINKING 3      // fast rainbow
+#define PIPECAT_LED_STATE_SPEAKING 4      // green comet
+#define PIPECAT_LED_STATE_CONVERSATION 5  // white breathing
+#define PIPECAT_LED_STATE_BOOT 6          // boot splash running
+extern uint8_t pipecat_led_state();
 extern void pipecat_replay_xvf_params();
 
 // Unattended recovery / boot guard (main.cpp, t_2e80e072)

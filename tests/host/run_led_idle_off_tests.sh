@@ -7,7 +7,7 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/xiao-esp32-s3/src"
-cp "$REPO/xiao-esp32-s3/src/"{led_phase.h,media.cpp} "$WORK/xiao-esp32-s3/src/"
+cp "$REPO/xiao-esp32-s3/src/"{led_phase.h,main.h,media.cpp} "$WORK/xiao-esp32-s3/src/"
 F="$REPO/tests/host/test_led_idle_off_frames.py"
 S="$REPO/tests/host/test_led_idle_off_source.py"
 M="$WORK/xiao-esp32-s3/src/media.cpp"

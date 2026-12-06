@@ -63,6 +63,7 @@ static std::atomic<bool> is_playing{false};
 static volatile bool pipecat_webrtc_connected = true;
 static std::atomic<uint8_t> s_led_brightness{150};
 static std::atomic<uint8_t> s_led_idle_off{0};
+static std::atomic<uint8_t> s_led_state{0};  // led_state readback (t_f629abdd)
 static int64_t g_now_us = 1000000;
 static int64_t esp_timer_get_time() { return g_now_us; }
 static uint32_t g_ring[12];
@@ -143,11 +144,14 @@ def main() -> int:
         "static std::atomic<int> g_server_phase{PHASE_NONE};",
         "static std::atomic<uint32_t> g_server_phase_ms{0};",
         "static LedState g_led_state = LED_OFF;",
+        block("static uint8_t led_state_code("),
         block("static uint32_t led_hsv("),
         block("static void led_render("),
         block("static void pipecat_led_step()"),
     ]
-    src = HARNESS.replace("@@EXTRACTED@@", "\n\n".join(parts))
+    defines = "\n".join(re.findall(r"^#define PIPECAT_LED_STATE_\w+ \d+",
+                                   (SRC / "main.h").read_text(), re.M))
+    src = HARNESS.replace("@@EXTRACTED@@", defines + "\n\n" + "\n\n".join(parts))
     cxx = os.environ.get("CXX", "c++")
     with tempfile.TemporaryDirectory() as tmp:
         cpp = Path(tmp) / "t.cpp"
