@@ -240,6 +240,10 @@ static constexpr uint8_t XVF_LED_COUNT = 12;
 // value legitimately changes on a day/night schedule.
 #define LED_NVS_NAMESPACE "led"
 #define LED_NVS_BRIGHTNESS_KEY "brightness"
+// led_idle_off (0/1, default 0): when 1 the connected IDLE ring renders dark
+// and only WAITING/THINKING/SPEAKING/CONVERSATION light it. Same namespace and
+// load-before-splash pattern as the brightness (t_cb8619f7).
+#define LED_NVS_IDLE_OFF_KEY "idle_off"
 #ifndef PIPECAT_LED_BOOT_SPLASH
 #define PIPECAT_LED_BOOT_SPLASH \
   1  // flowing-rainbow splash at boot (visible "on")
@@ -300,6 +304,10 @@ uint8_t pipecat_led_brightness() {
   return s_led_brightness.load();
 }
 
+// Live idle-off knob (0/1). Written by pipecat_xvf_tune("led_idle_off") and the
+// NVS replay at boot; read by pipecat_led_step() on core 1.
+static std::atomic<uint8_t> s_led_idle_off{0};
+
 static esp_err_t led_brightness_save(uint8_t value) {
   nvs_handle_t nvs;
   esp_err_t ret = nvs_open(LED_NVS_NAMESPACE, NVS_READWRITE, &nvs);
@@ -336,6 +344,34 @@ static void led_brightness_load() {
   } else if (ret != ESP_ERR_NVS_NOT_FOUND) {
     ESP_LOGW(LOG_TAG, "led_brightness: NVS read failed: %s",
              esp_err_to_name(ret));
+  }
+}
+
+static esp_err_t led_idle_off_save(uint8_t value) {
+  nvs_handle_t nvs;
+  esp_err_t ret = nvs_open(LED_NVS_NAMESPACE, NVS_READWRITE, &nvs);
+  if (ret != ESP_OK)
+    return ret;
+  ret = nvs_set_u8(nvs, LED_NVS_IDLE_OFF_KEY, value);
+  if (ret == ESP_OK)
+    ret = nvs_commit(nvs);
+  nvs_close(nvs);
+  return ret;
+}
+
+// Called next to led_brightness_load(), before the boot splash. Absent key =
+// knob off (today's ring).
+static void led_idle_off_load() {
+  nvs_handle_t nvs;
+  if (nvs_open(LED_NVS_NAMESPACE, NVS_READONLY, &nvs) != ESP_OK)
+    return;
+  uint8_t stored = 0;
+  esp_err_t ret = nvs_get_u8(nvs, LED_NVS_IDLE_OFF_KEY, &stored);
+  nvs_close(nvs);
+  if (ret == ESP_OK) {
+    s_led_idle_off.store(stored ? 1 : 0);
+    ESP_LOGI(LOG_TAG, "led_idle_off: restored %u from NVS",
+             (unsigned)s_led_idle_off.load());
   }
 }
 
@@ -525,6 +561,7 @@ enum class TuneTarget : uint8_t {
   XVF_INT32,
   DAC_ATTEN,
   LED_BRIGHTNESS,  // ESP32-side ring scalar, own NVS namespace (not xvf_dsp)
+  LED_IDLE_OFF,    // ESP32-side idle-ring-dark knob 0/1, same NVS namespace
   // One-byte XMOS register (uint8 write, uint8 readback). Used for the GPO
   // LED post-stage (LED_BRIGHTNESS 20/13, LED_GAMMIFY 20/14).
   XVF_UINT8,
@@ -609,6 +646,10 @@ static const TuneEntry kTuneEntries[] = {
     // (<=50ms) renders at the new level.
     {"led_brightness", 0, 0, TuneTarget::LED_BRIGHTNESS, false, true, 0.0f,
      255.0f, static_cast<float>(PIPECAT_LED_BRIGHTNESS), false},
+    // 1 = connected idle ring dark (lit only in a conversation turn). Own NVS
+    // key in the "led" namespace like led_brightness; default 0 = today's ring.
+    {"led_idle_off", 0, 0, TuneTarget::LED_IDLE_OFF, false, true, 0.0f, 1.0f,
+     0.0f, false},
     // XMOS LED post-stage (t_61530bca). The chip applies LED_BRIGHTNESS
     // (0..255, factory 127) and, when LED_GAMMIFY=1, a gamma curve to the
     // 48-byte ring payload AFTER the ESP32 scaler above. Measured 2026-10-11 on
@@ -718,8 +759,14 @@ bool pipecat_xvf_param_default(const char *param, float *value) {
 bool pipecat_xvf_param_self_persist(const char *param, float applied_value,
                                     esp_err_t *ret) {
   const TuneEntry *entry = find_tune_entry(param);
-  if (entry == nullptr || entry->target != TuneTarget::LED_BRIGHTNESS ||
-      ret == nullptr) {
+  if (entry == nullptr || ret == nullptr) {
+    return false;
+  }
+  if (entry->target == TuneTarget::LED_IDLE_OFF) {
+    *ret = led_idle_off_save(static_cast<uint8_t>(applied_value));
+    return true;
+  }
+  if (entry->target != TuneTarget::LED_BRIGHTNESS) {
     return false;
   }
   *ret = led_brightness_save(static_cast<uint8_t>(applied_value));
@@ -742,6 +789,11 @@ esp_err_t pipecat_xvf_read_param(const char *param, float *readback,
   }
   if (entry->target == TuneTarget::LED_BRIGHTNESS) {
     *readback = static_cast<float>(s_led_brightness.load());
+    *readback_valid = true;
+    return ESP_OK;
+  }
+  if (entry->target == TuneTarget::LED_IDLE_OFF) {
+    *readback = static_cast<float>(s_led_idle_off.load());
     *readback_valid = true;
     return ESP_OK;
   }
@@ -797,6 +849,18 @@ esp_err_t pipecat_xvf_tune(const char *param, float value,
              (double)value, atten, atten * 0.5, result->clamped,
              ok ? "ESP_OK" : "ESP_FAIL");
     return ok ? ESP_OK : ESP_FAIL;
+  }
+
+  if (entry->target == TuneTarget::LED_IDLE_OFF) {
+    // Range-clamped 0..1 (int-cast). pipecat_led_step() reads it on the next
+    // 50ms frame; persistence is the handler's call, like led_brightness.
+    uint8_t on = applied_value >= 1.0f ? 1 : 0;
+    s_led_idle_off.store(on);
+    result->readback = static_cast<float>(on);
+    result->readback_valid = true;
+    result->applied = true;
+    ESP_LOGI(LOG_TAG, "led tune: led_idle_off=%u", (unsigned)on);
+    return ESP_OK;
   }
 
   if (entry->target == TuneTarget::LED_BRIGHTNESS) {
@@ -2175,6 +2239,7 @@ void pipecat_init_audio_capture() {
   // Restore the persisted LED level FIRST: init_i2c_and_codec() runs the boot
   // rainbow splash, and a 2 AM reboot must splash at the night level.
   led_brightness_load();
+  led_idle_off_load();
   init_i2c_and_codec();
   init_i2s();
 }
@@ -3112,6 +3177,11 @@ static void pipecat_led_step() {
   } else {
     st = LED_IDLE;
     led_beam = -1;
+  }
+  // led_idle_off: the connected idle ring (server idle, or the TTL/no-phase
+  // fallback with nothing playing) goes dark. Every other state is unchanged.
+  if (st == LED_IDLE && s_led_idle_off.load()) {
+    st = LED_OFF;
   }
   g_led_state = st;
   led_render(st, led_beam);
