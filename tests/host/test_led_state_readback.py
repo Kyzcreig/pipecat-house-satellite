@@ -109,10 +109,7 @@ static std::atomic<uint8_t> s_led_state{PIPECAT_LED_STATE_OFF};
 static int64_t g_now_us = 1000000;
 static int64_t esp_timer_get_time() { return g_now_us; }
 static uint32_t g_ring[12];
-static esp_err_t xvf_write_led_ring(const uint32_t rgb[12]) {
-  memcpy(g_ring, rgb, sizeof g_ring);
-  return ESP_OK;
-}
+static void led_ring_submit(const uint32_t rgb[12]) { memcpy(g_ring, rgb, sizeof g_ring); }
 static int g_xvf_reads = 0;
 static esp_err_t xvf_read_floats(uint8_t, uint8_t, float *, size_t) { g_xvf_reads++; return ESP_OK; }
 static esp_err_t xvf_read_bytes(uint8_t, uint8_t, uint8_t *, size_t) { g_xvf_reads++; return ESP_OK; }

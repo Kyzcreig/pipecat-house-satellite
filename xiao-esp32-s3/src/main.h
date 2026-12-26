@@ -104,7 +104,8 @@ extern size_t pipecat_xvf_persistent_param_count();
 extern const char *pipecat_xvf_persistent_param_name(size_t index);
 extern bool pipecat_xvf_param_default(const char *param, float *value);
 // Params that own their persistence outside the xvf_dsp namespace
-// (led_brightness, led_idle_off). true = handled, *ret is the NVS result.
+// (led_brightness, led_idle_off, led_ring_mode). true = handled, *ret is the
+// NVS result.
 extern bool pipecat_xvf_param_self_persist(const char *param,
                                            float applied_value, esp_err_t *ret);
 // Live LED ring master brightness 0..255 (runtime, NVS-persisted).
@@ -121,6 +122,15 @@ extern uint8_t pipecat_led_brightness();
 #define PIPECAT_LED_STATE_CONVERSATION 5  // white breathing
 #define PIPECAT_LED_STATE_BOOT 6          // boot splash running
 extern uint8_t pipecat_led_state();
+// Ring diagnostics (t_c3651519, led_ring.h): GET /led/diag. false = no memory
+// or it did not fit.
+#define PIPECAT_LED_DIAG_CAPACITY 6144
+extern bool pipecat_led_diag_json(char *out, size_t capacity);
+// One test fault ("write" | "effect" | "power"). false = unknown name.
+extern bool pipecat_led_inject(const char *what);
+// Call >= 100 ms before a reboot: an image without led_ring_mode never powers
+// the ring back on.
+extern void pipecat_led_ring_release();
 extern void pipecat_replay_xvf_params();
 
 // Unattended recovery / boot guard (main.cpp, t_2e80e072)

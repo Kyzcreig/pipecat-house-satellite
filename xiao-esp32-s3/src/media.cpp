@@ -18,6 +18,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "led_phase.h"
+#include "led_ring.h"
 #include "main.h"
 #include "nvs.h"
 #if PIPECAT_XVF_ROUTE_CAL
@@ -212,9 +213,12 @@ static constexpr uint8_t XVF_CMD_GPO_LED_RING_VALUE = 18;
 // WS2812 drive. Exposed over /xvf/tune as xmos_led_brightness /
 // xmos_led_gammify (t_61530bca) so the post-stage can be measured and set
 // without a reflash.
+static constexpr uint8_t XVF_CMD_GPO_LED_EFFECT = 12;
 static constexpr uint8_t XVF_CMD_GPO_LED_BRIGHTNESS = 13;
 static constexpr uint8_t XVF_CMD_GPO_LED_GAMMIFY = 14;
-static constexpr uint8_t XVF_GPO_MUTE_PIN = 30;  // GPIO 30 = mic mute
+static constexpr uint8_t XVF_GPO_MUTE_PIN = 30;        // GPIO 30 = mic mute
+static constexpr uint8_t XVF_GPO_LED_POWER_PIN = 33;   // X0D33, high = on
+static constexpr uint8_t XVF_GPO_LED_POWER_INDEX = 3;  // in GPO_READ_VALUES
 static constexpr uint8_t XVF_LED_COUNT = 12;
 
 // Master enable + one-shot self-test for the LED ring (both build-overridable).
@@ -244,6 +248,8 @@ static constexpr uint8_t XVF_LED_COUNT = 12;
 // and only WAITING/THINKING/SPEAKING/CONVERSATION light it. Same namespace and
 // load-before-splash pattern as the brightness (t_cb8619f7).
 #define LED_NVS_IDLE_OFF_KEY "idle_off"
+// led_ring_mode (0/1/2, default 0): how often the ring is written (led_ring.h).
+#define LED_NVS_RING_MODE_KEY "ring_mode"
 #ifndef PIPECAT_LED_BOOT_SPLASH
 #define PIPECAT_LED_BOOT_SPLASH \
   1  // flowing-rainbow splash at boot (visible "on")
@@ -307,6 +313,37 @@ uint8_t pipecat_led_brightness() {
 // Live idle-off knob (0/1). Written by pipecat_xvf_tune("led_idle_off") and the
 // NVS replay at boot; read by pipecat_led_step() on core 1.
 static std::atomic<uint8_t> s_led_idle_off{0};
+
+// Live ring write mode. Written like led_idle_off, read by the LED task.
+static std::atomic<uint8_t> s_led_ring_mode{0};
+
+// Ring and control-bus diagnostics (t_c3651519), read by GET /led/diag.
+static LedRingCounters s_ring_counters;
+static LedEventLog s_ring_events;
+static portMUX_TYPE s_ring_events_lock = portMUX_INITIALIZER_UNLOCKED;
+static std::atomic<LedInject> s_ring_inject{LedInject::NONE};
+
+static uint32_t uptime_ms() {
+  return static_cast<uint32_t>(esp_timer_get_time() / 1000);
+}
+
+static void ring_event(LedEvent kind, uint8_t a, uint32_t want, uint32_t got) {
+  const uint32_t now = uptime_ms();
+  portENTER_CRITICAL(&s_ring_events_lock);
+  s_ring_events.add(kind, a, want, got, now);
+  portEXIT_CRITICAL(&s_ring_events_lock);
+}
+
+// The driver reports NACK, hardware timeout and lost arbitration as one class.
+static void note_bus_error(uint8_t resid, uint8_t cmd, esp_err_t err) {
+  if (err == ESP_ERR_TIMEOUT) {
+    s_ring_counters.bus_timeouts++;
+  } else {
+    s_ring_counters.bus_failed++;
+  }
+  ring_event(LedEvent::BUS_ERROR, 0, static_cast<uint32_t>(resid) << 8 | cmd,
+             static_cast<uint32_t>(err));
+}
 
 // What the ring is rendering now (PIPECAT_LED_STATE_*, main.h). Written by the
 // boot splash and by pipecat_led_step() on core 1; read by GET /xvf/read
@@ -384,6 +421,31 @@ static void led_idle_off_load() {
   }
 }
 
+static esp_err_t led_ring_mode_save(uint8_t value) {
+  nvs_handle_t nvs;
+  esp_err_t ret = nvs_open(LED_NVS_NAMESPACE, NVS_READWRITE, &nvs);
+  if (ret != ESP_OK)
+    return ret;
+  ret = nvs_set_u8(nvs, LED_NVS_RING_MODE_KEY, value);
+  if (ret == ESP_OK)
+    ret = nvs_commit(nvs);
+  nvs_close(nvs);
+  return ret;
+}
+
+// Absent key or a value from a newer image = mode 0.
+static void led_ring_mode_load() {
+  nvs_handle_t nvs;
+  if (nvs_open(LED_NVS_NAMESPACE, NVS_READONLY, &nvs) != ESP_OK)
+    return;
+  uint8_t stored = 0;
+  esp_err_t ret = nvs_get_u8(nvs, LED_NVS_RING_MODE_KEY, &stored);
+  nvs_close(nvs);
+  if (ret == ESP_OK && stored <= LED_RING_MODE_MAX) {
+    s_led_ring_mode.store(stored);
+  }
+}
+
 static bool aic3104_write(uint8_t reg, uint8_t value) {
   if (aic3104 == nullptr) {
     return false;
@@ -418,22 +480,20 @@ static esp_err_t xvf_write_bytes(uint8_t resid, uint8_t cmd,
   if (ret != ESP_OK) {
     ESP_LOGW(LOG_TAG, "XVF3800 write resid=%u cmd=%u failed: %s", resid, cmd,
              esp_err_to_name(ret));
+    note_bus_error(resid, cmd, ret);
   }
   return ret;
 }
 
-static esp_err_t xvf_read_bytes(uint8_t resid, uint8_t cmd, uint8_t *out,
-                                size_t out_len) {
+// resp holds the status byte + out_len payload bytes.
+static esp_err_t xvf_read_into(uint8_t resid, uint8_t cmd, uint8_t *resp,
+                               size_t out_len) {
   if (xvf3800 == nullptr) {
     return ESP_ERR_INVALID_STATE;
-  }
-  if (out_len > XVF_READ_MAX_PAYLOAD) {
-    return ESP_ERR_INVALID_SIZE;
   }
 
   uint8_t req[3] = {resid, static_cast<uint8_t>(cmd | XVF_READ_BIT),
                     static_cast<uint8_t>(out_len + 1)};
-  uint8_t resp[XVF_READ_MAX_PAYLOAD + 1] = {};
   // ESP-IDF 5.5 serializes master operations with the I2C bus semaphore, so
   // this transaction is safe from both the HTTP and LED tasks.
   for (int attempt = 0; attempt < XVF_CONTROL_RETRIES; attempt++) {
@@ -443,22 +503,38 @@ static esp_err_t xvf_read_bytes(uint8_t resid, uint8_t cmd, uint8_t *out,
     if (ret != ESP_OK) {
       ESP_LOGW(LOG_TAG, "XVF3800 read resid=%u cmd=%u failed: %s", resid, cmd,
                esp_err_to_name(ret));
+      note_bus_error(resid, cmd, ret);
       return ret;
     }
 
     uint8_t status = resp[0];
     if (status == XVF_CTRL_DONE) {
-      memcpy(out, &resp[1], out_len);
       return ESP_OK;
     }
     if (status != XVF_CTRL_WAIT && status != XVF_SERVICER_COMMAND_RETRY) {
       ESP_LOGW(LOG_TAG, "XVF3800 read resid=%u cmd=%u returned status 0x%02x",
                resid, cmd, status);
+      s_ring_counters.read_refused++;
       return ESP_ERR_INVALID_RESPONSE;
     }
+    s_ring_counters.read_waits++;
     vTaskDelay(pdMS_TO_TICKS(1));
   }
+  s_ring_counters.read_gave_up++;
   return ESP_ERR_TIMEOUT;
+}
+
+static esp_err_t xvf_read_bytes(uint8_t resid, uint8_t cmd, uint8_t *out,
+                                size_t out_len) {
+  if (out_len > XVF_READ_MAX_PAYLOAD) {
+    return ESP_ERR_INVALID_SIZE;
+  }
+  uint8_t resp[XVF_READ_MAX_PAYLOAD + 1] = {};
+  esp_err_t ret = xvf_read_into(resid, cmd, resp, out_len);
+  if (ret == ESP_OK) {
+    memcpy(out, &resp[1], out_len);
+  }
+  return ret;
 }
 
 static void store_le32(uint8_t *out, uint32_t value) {
@@ -571,6 +647,7 @@ enum class TuneTarget : uint8_t {
   DAC_ATTEN,
   LED_BRIGHTNESS,  // ESP32-side ring scalar, own NVS namespace (not xvf_dsp)
   LED_IDLE_OFF,    // ESP32-side idle-ring-dark knob 0/1, same NVS namespace
+  LED_RING_MODE,   // ESP32-side ring write mode 0/1/2, same NVS namespace
   // One-byte XMOS register (uint8 write, uint8 readback). Used for the GPO
   // LED post-stage (LED_BRIGHTNESS 20/13, LED_GAMMIFY 20/14).
   XVF_UINT8,
@@ -659,6 +736,9 @@ static const TuneEntry kTuneEntries[] = {
     // key in the "led" namespace like led_brightness; default 0 = today's ring.
     {"led_idle_off", 0, 0, TuneTarget::LED_IDLE_OFF, false, true, 0.0f, 1.0f,
      0.0f, false},
+    // How often the ring is written (led_ring.h); default 0 = every frame.
+    {"led_ring_mode", 0, 0, TuneTarget::LED_RING_MODE, false, true, 0.0f,
+     static_cast<float>(LED_RING_MODE_MAX), 0.0f, false},
     // XMOS LED post-stage (t_61530bca). The chip applies LED_BRIGHTNESS
     // (0..255, factory 127) and, when LED_GAMMIFY=1, a gamma curve to the
     // 48-byte ring payload AFTER the ESP32 scaler above. Measured 2026-10-11 on
@@ -775,6 +855,10 @@ bool pipecat_xvf_param_self_persist(const char *param, float applied_value,
     *ret = led_idle_off_save(static_cast<uint8_t>(applied_value));
     return true;
   }
+  if (entry->target == TuneTarget::LED_RING_MODE) {
+    *ret = led_ring_mode_save(static_cast<uint8_t>(applied_value));
+    return true;
+  }
   if (entry->target != TuneTarget::LED_BRIGHTNESS) {
     return false;
   }
@@ -803,6 +887,11 @@ esp_err_t pipecat_xvf_read_param(const char *param, float *readback,
   }
   if (entry->target == TuneTarget::LED_IDLE_OFF) {
     *readback = static_cast<float>(s_led_idle_off.load());
+    *readback_valid = true;
+    return ESP_OK;
+  }
+  if (entry->target == TuneTarget::LED_RING_MODE) {
+    *readback = static_cast<float>(s_led_ring_mode.load());
     *readback_valid = true;
     return ESP_OK;
   }
@@ -869,6 +958,15 @@ esp_err_t pipecat_xvf_tune(const char *param, float value,
     result->readback_valid = true;
     result->applied = true;
     ESP_LOGI(LOG_TAG, "led tune: led_idle_off=%u", (unsigned)on);
+    return ESP_OK;
+  }
+
+  if (entry->target == TuneTarget::LED_RING_MODE) {
+    s_led_ring_mode.store(static_cast<uint8_t>(applied_value));
+    result->readback = applied_value;
+    result->readback_valid = true;
+    result->applied = true;
+    ESP_LOGI(LOG_TAG, "led tune: led_ring_mode=%d", (int)applied_value);
     return ESP_OK;
   }
 
@@ -1677,6 +1775,7 @@ static esp_err_t xvf_write_led_ring(const uint32_t rgb[XVF_LED_COUNT]) {
                                       pdMS_TO_TICKS(XVF_CONTROL_TIMEOUT_MS));
   if (ret != ESP_OK) {
     ESP_LOGW(LOG_TAG, "LED ring write failed: %s", esp_err_to_name(ret));
+    note_bus_error(XVF_RESID_GPO, XVF_CMD_GPO_LED_RING_VALUE, ret);
   }
   return ret;
 }
@@ -1688,6 +1787,56 @@ static esp_err_t xvf_led_fill(uint32_t rgb) {
     ring[i] = rgb;
   }
   return xvf_write_led_ring(ring);
+}
+
+// The chip side of LedRing (led_ring.h).
+struct XvfRingIo {
+  bool write_ring(const uint32_t *rgb) {
+    return xvf_write_led_ring(rgb) == ESP_OK;
+  }
+  bool read_ring(uint32_t *rgb) {
+    uint8_t resp[1 + XVF_LED_COUNT * 4] = {};
+    if (xvf_read_into(XVF_RESID_GPO, XVF_CMD_GPO_LED_RING_VALUE, resp,
+                      sizeof(resp) - 1) != ESP_OK) {
+      return false;
+    }
+    for (int i = 0; i < XVF_LED_COUNT; i++) {
+      rgb[i] = load_le32(&resp[1 + i * 4]);  // [B, G, R, 0] = 0x00RRGGBB
+    }
+    return true;
+  }
+  bool read_effect(uint8_t *effect) {
+    return xvf_read_bytes(XVF_RESID_GPO, XVF_CMD_GPO_LED_EFFECT, effect, 1) ==
+           ESP_OK;
+  }
+  bool write_effect(uint8_t effect) {
+    return xvf_write_uint8(XVF_RESID_GPO, XVF_CMD_GPO_LED_EFFECT, effect) ==
+           ESP_OK;
+  }
+  bool write_power(bool on) {
+    return xvf_write_u8_pair(XVF_RESID_GPO, XVF_CMD_GPO_WRITE_VALUE,
+                             XVF_GPO_LED_POWER_PIN, on ? 1 : 0) == ESP_OK;
+  }
+  bool read_power(bool *on) {
+    uint8_t pins[5] = {};
+    if (xvf_read_bytes(XVF_RESID_GPO, XVF_CMD_GPO_READ_VALUES, pins,
+                       sizeof(pins)) != ESP_OK) {
+      return false;
+    }
+    *on = pins[XVF_GPO_LED_POWER_INDEX] != 0;
+    return true;
+  }
+  void event(LedEvent kind, uint8_t a, uint32_t want, uint32_t got) {
+    ring_event(kind, a, want, got);
+  }
+};
+static XvfRingIo s_ring_io;
+static LedRing<XvfRingIo> s_ring(s_ring_io, s_ring_counters);
+static bool s_ring_verify_due = false;  // LED task only
+
+static void led_ring_submit(const uint32_t rgb[XVF_LED_COUNT]) {
+  s_ring_verify_due = s_ring.step(s_led_ring_mode.load(), rgb, uptime_ms(),
+                                  s_ring_inject.exchange(LedInject::NONE));
 }
 
 // --- LED state machine (ported behavior from ESPHome respeaker_xvf3800)
@@ -1934,7 +2083,7 @@ static void led_render(LedState state, int beam_led) {
       break;
     }
   }
-  xvf_write_led_ring(ring);
+  led_ring_submit(ring);
 #endif
 }
 
@@ -2046,6 +2195,9 @@ static void configure_xvf3800_dsp_profile() {
   // startup so "turning on" is clearly visible (matches ESPHome boot behavior).
   if (xvf3800_present) {
     s_led_state.store(PIPECAT_LED_STATE_BOOT);
+    // The chip keeps its pins over an ESP32 restart, so led_ring_mode 2 may
+    // have left the ring without power.
+    s_ring_io.write_power(true);
     const float bmax =
         s_led_brightness.load() / 255.0f;  // persisted level, loaded above
     const float step = 360.0f / XVF_LED_COUNT;
@@ -2281,6 +2433,7 @@ void pipecat_init_audio_capture() {
   // Restore the persisted LED level FIRST: init_i2c_and_codec() runs the boot
   // rainbow splash, and a 2 AM reboot must splash at the night level.
   led_brightness_load();
+  led_ring_mode_load();
   led_idle_off_load();
   init_i2c_and_codec();
   init_i2s();
@@ -3232,12 +3385,93 @@ static void pipecat_led_step() {
 }
 
 #ifndef LINUX_BUILD
+// Once a second: stamp what could explain a supply dip or a busy bus.
+static void ring_diag_sample() {
+  static uint32_t last_ms = 0;
+  static uint32_t drops = 0;
+  static uint32_t heap_low = UINT32_MAX;
+  static bool peer_up = false;
+  const uint32_t now = uptime_ms();
+  if (now - last_ms < 1000) {
+    return;
+  }
+  last_ms = now;
+  const uint32_t d = pipecat_wifi_disconnects();
+  if (d != drops) {
+    drops = d;
+    ring_event(LedEvent::WIFI_DROP, 0, 0, d);
+  }
+  const bool up = pipecat_webrtc_connected;
+  if (up != peer_up) {
+    peer_up = up;
+    ring_event(up ? LedEvent::PEER_UP : LedEvent::PEER_DOWN, 0, 0, 0);
+  }
+  const uint32_t low = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL);
+  if (heap_low == UINT32_MAX || low + 1024 <= heap_low) {
+    heap_low = low;
+    ring_event(LedEvent::HEAP_LOW, 0, 0, low);
+  }
+}
+
 void pipecat_led_task(void *arg) {
   (void)arg;
-  const TickType_t period = pdMS_TO_TICKS(50);  // ~20Hz
+  constexpr int kPeriodMs = 50;  // ~20Hz
+  constexpr int kVerifyMs = 20;
   while (1) {
     pipecat_led_step();
-    vTaskDelay(period);
+    int left = kPeriodMs;
+    if (s_ring_verify_due) {
+      s_ring_verify_due = false;
+      const uint32_t t0 = uptime_ms();
+      vTaskDelay(pdMS_TO_TICKS(kVerifyMs));
+      s_ring.verify();
+      left -= static_cast<int>(uptime_ms() - t0);
+    }
+    ring_diag_sample();
+    vTaskDelay(pdMS_TO_TICKS(left > 10 ? left : 10));
   }
+}
+
+bool pipecat_led_diag_json(char *out, size_t capacity) {
+  LedEventLog *log = static_cast<LedEventLog *>(malloc(sizeof(LedEventLog)));
+  if (log == nullptr) {
+    return false;
+  }
+  portENTER_CRITICAL(&s_ring_events_lock);
+  *log = s_ring_events;
+  portEXIT_CRITICAL(&s_ring_events_lock);
+  char head[256];
+  snprintf(head, sizeof(head),
+           "\"ok\":true,\"mac\":\"%s\",\"uptime_ms\":%lld,"
+           "\"reset_reason\":\"%s\",\"led_ring_mode\":%u,\"led_state\":%u,"
+           "\"ring_power\":%d,\"wifi_disconnects\":%lu",
+           pipecat_sta_mac_str(), (long long)(esp_timer_get_time() / 1000),
+           pipecat_reset_reason_name(), (unsigned)s_led_ring_mode.load(),
+           (unsigned)s_led_state.load(), s_ring.power(),
+           (unsigned long)pipecat_wifi_disconnects());
+  const bool ok = led_ring_diag_json(out, capacity, head, s_ring_counters, *log,
+                                     uptime_ms());
+  free(log);
+  return ok;
+}
+
+bool pipecat_led_inject(const char *what) {
+  LedInject inject;
+  if (strcmp(what, "write") == 0) {
+    inject = LedInject::WRITE;
+  } else if (strcmp(what, "effect") == 0) {
+    inject = LedInject::EFFECT;
+  } else if (strcmp(what, "power") == 0) {
+    inject = LedInject::POWER;
+  } else {
+    return false;
+  }
+  s_ring_inject.store(inject);
+  return true;
+}
+
+// RAM only: the LED task powers the ring on its next step.
+void pipecat_led_ring_release() {
+  s_led_ring_mode.store(0);
 }
 #endif
