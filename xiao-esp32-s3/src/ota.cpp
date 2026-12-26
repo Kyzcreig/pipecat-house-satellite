@@ -1579,6 +1579,17 @@ static esp_err_t playback_stats_handler(httpd_req_t *req) {
   return ret;
 }
 
+extern void pipecat_ring_probe(char *body, size_t cap);
+static esp_err_t ring_probe_handler(httpd_req_t *req) {
+  char *body = static_cast<char *>(heap_caps_calloc(1, 4096, MALLOC_CAP_SPIRAM));
+  if (!body) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "oom");
+  pipecat_ring_probe(body, 4096);
+  httpd_resp_set_type(req, "application/json");
+  esp_err_t r = httpd_resp_sendstr(req, body);
+  free(body);
+  return r;
+}
+
 void pipecat_init_ota_server() {
   httpd_config_t config = HTTPD_DEFAULT_CONFIG();
   config.server_port = OTA_HTTP_PORT;
@@ -1599,6 +1610,7 @@ void pipecat_init_ota_server() {
 #if PIPECAT_BLE_PROXY
   config.max_uri_handlers += 2;  // GET/POST /ble/proxy (ble_proxy.cpp)
 #endif
+  config.max_uri_handlers += 1;  // PROBE ONLY
   config.recv_wait_timeout = 10;
   config.send_wait_timeout = 10;
 
@@ -1723,6 +1735,9 @@ void pipecat_init_ota_server() {
   ESP_ERROR_CHECK(httpd_register_uri_handler(g_ota_server, &hub_url_get));
   ESP_ERROR_CHECK(httpd_register_uri_handler(g_ota_server, &hub_url_post));
   ESP_ERROR_CHECK(httpd_register_uri_handler(g_ota_server, &hub_url_delete));
+  httpd_uri_t ring_probe_uri = {
+      .uri = "/led/probe", .method = HTTP_POST, .handler = ring_probe_handler, .user_ctx = NULL};
+  ESP_ERROR_CHECK(httpd_register_uri_handler(g_ota_server, &ring_probe_uri));
 #if PIPECAT_REDIAL
   ESP_ERROR_CHECK(pipecat_webrtc_register_http(g_ota_server));
 #endif

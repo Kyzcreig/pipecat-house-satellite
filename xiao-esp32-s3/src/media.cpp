@@ -1690,6 +1690,79 @@ static esp_err_t xvf_led_fill(uint32_t rgb) {
   return xvf_write_led_ring(ring);
 }
 
+// PROBE ONLY (t_c3651519): 48-byte read of the ring register.
+static esp_err_t probe_read_ring(uint8_t out[48], int *retries, uint8_t *status) {
+  const uint8_t req[3] = {XVF_RESID_GPO, XVF_CMD_GPO_LED_RING_VALUE | XVF_READ_BIT, 49};
+  uint8_t resp[49];
+  for (int a = 0; a < XVF_CONTROL_RETRIES; a++) {
+    esp_err_t r = i2c_master_transmit_receive(xvf3800, req, sizeof(req), resp, sizeof(resp),
+                                              pdMS_TO_TICKS(XVF_CONTROL_TIMEOUT_MS));
+    if (r != ESP_OK) return r;
+    *status = resp[0];
+    if (resp[0] == XVF_CTRL_DONE) { memcpy(out, resp + 1, 48); return ESP_OK; }
+    if (resp[0] != XVF_CTRL_WAIT && resp[0] != XVF_SERVICER_COMMAND_RETRY) return ESP_ERR_INVALID_RESPONSE;
+    (*retries)++;
+    vTaskDelay(pdMS_TO_TICKS(1));
+  }
+  return ESP_ERR_TIMEOUT;
+}
+
+static std::atomic<bool> s_probe_busy{false};
+void pipecat_ring_probe(char *body, size_t cap) {
+  s_probe_busy.store(true);
+  vTaskDelay(pdMS_TO_TICKS(120));  // let a running LED step finish
+  size_t u = snprintf(body, cap, "{\"rows\":[");
+  const int delays[] = {0, 5, 20};
+  uint32_t seed = 0x1234567;
+  for (int d = 0; d < 3; d++) {
+    int wr_err = 0, rd_err = 0, mism = 0, retries = 0, last_err = 0;
+    uint8_t status = 0xEE, want[48] = {}, got[48] = {}, bw[48] = {}, bg[48] = {};
+    int64_t us = 0;
+    for (int n = 0; n < 40; n++) {
+      uint32_t ring[XVF_LED_COUNT];
+      for (int i = 0; i < XVF_LED_COUNT; i++) {
+        seed = seed * 1664525u + 1013904223u;
+        ring[i] = (seed >> 8) & 0x001F1F1F;
+        want[i * 4] = ring[i]; want[i * 4 + 1] = ring[i] >> 8;
+        want[i * 4 + 2] = ring[i] >> 16; want[i * 4 + 3] = 0;
+      }
+      if (xvf_write_led_ring(ring) != ESP_OK) { wr_err++; continue; }
+      if (delays[d]) vTaskDelay(pdMS_TO_TICKS(delays[d]));
+      int64_t t = esp_timer_get_time();
+      esp_err_t r = probe_read_ring(got, &retries, &status);
+      us += esp_timer_get_time() - t;
+      if (r != ESP_OK) { rd_err++; last_err = r; }
+      else if (memcmp(want, got, 48)) { mism++; memcpy(bw, want, 48); memcpy(bg, got, 48); }
+    }
+    u += snprintf(body + u, cap - u, "%s{\"delay_ms\":%d,\"n\":40,\"wr_err\":%d,\"rd_err\":%d,\"last_err\":\"%s\",\"last_status\":%u,\"mismatch\":%d,\"retries\":%d,\"read_us_avg\":%d,\"last_got\":\"",
+                  d ? "," : "", delays[d], wr_err, rd_err, last_err ? esp_err_to_name(last_err) : "", status, mism, retries, (int)(us / 40));
+    for (int i = 0; i < 48; i++) u += snprintf(body + u, cap - u, "%02x", got[i]);
+    u += snprintf(body + u, cap - u, "\",\"bad_want\":\"");
+    for (int i = 0; mism && i < 48; i++) u += snprintf(body + u, cap - u, "%02x", bw[i]);
+    u += snprintf(body + u, cap - u, "\",\"bad_got\":\"");
+    for (int i = 0; mism && i < 48; i++) u += snprintf(body + u, cap - u, "%02x", bg[i]);
+    u += snprintf(body + u, cap - u, "\"}");
+  }
+  xvf_led_fill(0);
+  u += snprintf(body + u, cap - u, "],\"power\":[");
+  const uint8_t seq[] = {0, 1, 0, 1};
+  for (int i = 0; i < 4; i++) {
+    esp_err_t w = xvf_write_u8_pair(XVF_RESID_GPO, XVF_CMD_GPO_WRITE_VALUE, 33, seq[i]);
+    uint8_t g0[5] = {}, g20[5] = {}, eff = 0xEE;
+    esp_err_t r0 = xvf_read_bytes(XVF_RESID_GPO, XVF_CMD_GPO_READ_VALUES, g0, 5);
+    vTaskDelay(pdMS_TO_TICKS(20));
+    esp_err_t r20 = xvf_read_bytes(XVF_RESID_GPO, XVF_CMD_GPO_READ_VALUES, g20, 5);
+    xvf_read_bytes(XVF_RESID_GPO, 12, &eff, 1);
+    uint8_t ringb[48] = {}; int rt = 0; uint8_t st = 0;
+    esp_err_t rr = probe_read_ring(ringb, &rt, &st);
+    u += snprintf(body + u, cap - u, "%s{\"set\":%u,\"w\":%d,\"r0\":%d,\"r20\":%d,\"now\":%u,\"after20\":%u,\"all\":\"%u%u%u%u%u\",\"effect\":%u,\"ring_read\":%d}",
+                  i ? "," : "", seq[i], w, r0, r20, g0[3], g20[3], g20[0], g20[1], g20[2], g20[3], g20[4], eff, rr);
+  }
+  snprintf(body + u, cap - u, "]}");
+  s_probe_busy.store(false);
+}
+
+
 // --- LED state machine (ported behavior from ESPHome respeaker_xvf3800)
 // -------- Drives the ring from the device's own state signals. Wake is
 // SERVER-side in Track-B, so "listening" here is inferred from mic activity +
@@ -3163,6 +3236,7 @@ static void pipecat_led_step() {
 #if !PIPECAT_LED_ENABLE
   return;
 #else
+  if (s_probe_busy.load()) return;  // PROBE ONLY
   static int led_beam = -1;            // target beam LED (-1 = none)
   static uint32_t beam_poll_tick = 0;  // throttles the (blocking) az read
   LedState st;
