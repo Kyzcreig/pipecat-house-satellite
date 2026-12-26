@@ -3466,6 +3466,9 @@ bool pipecat_led_inject(const char *what) {
   } else {
     return false;
   }
+  if (!led_inject_allowed(s_led_ring_mode.load(), inject)) {
+    return false;
+  }
   s_ring_inject.store(inject);
   return true;
 }

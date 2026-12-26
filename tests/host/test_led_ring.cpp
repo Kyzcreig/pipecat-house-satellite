@@ -251,6 +251,11 @@ static void injected_faults_move_their_counter() {
   CHECK(r.n.injected == 1 && r.n.bad_writes == 1 && r.chip.held[0] == 0);
   r.run(3, LedInject::POWER);  // mode 0 could not repair it, so it is refused
   CHECK(r.n.injected == 1 && r.chip.power);
+  // the HTTP handler asks the same rule, so it never says ok to a dropped fault
+  for (auto what : {LedInject::EFFECT, LedInject::POWER})
+    CHECK(!led_inject_allowed(0, what) && led_inject_allowed(1, what) &&
+          led_inject_allowed(2, what));
+  CHECK(led_inject_allowed(0, LedInject::WRITE));
   r.mode = 2;
   r.run(100);
   r.run(30, LedInject::WRITE);

@@ -110,6 +110,12 @@ struct LedRingCounters {
 // the bench can prove each counter moves.
 enum class LedInject : uint8_t { NONE, WRITE, EFFECT, POWER };
 
+// Mode 0 never looks at the chip's mode or power pin, so nothing would undo
+// those faults: they are refused there.
+static inline bool led_inject_allowed(uint8_t mode, LedInject what) {
+  return mode != 0 || what == LedInject::WRITE;
+}
+
 // Io: bool write_ring(const uint32_t *), bool read_ring(uint32_t *),
 //     bool read_effect(uint8_t *), bool write_effect(uint8_t),
 //     bool write_power(bool), bool read_power(bool *),
@@ -267,8 +273,8 @@ class LedRing {
   }
 
   void do_inject(LedInject what) {
-    if (mode_ == 0 && what != LedInject::WRITE) {
-      return;  // mode 0 never looks at these, so nothing would undo them
+    if (!led_inject_allowed(mode_, what)) {
+      return;  // the mode changed after the request was accepted
     }
     n_.injected++;
     io_.event(LedEvent::INJECTED, static_cast<uint8_t>(what), 0, 0);

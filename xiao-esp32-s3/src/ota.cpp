@@ -1609,7 +1609,9 @@ static esp_err_t led_inject_handler(httpd_req_t *req) {
       !pipecat_led_inject(what)) {
     httpd_resp_set_status(req, "400 Bad Request");
     return httpd_resp_sendstr(
-        req, "{\"error\":\"need ?inject=write|effect|power\"}");
+        req,
+        "{\"error\":\"need ?inject=write, or effect|power in led_ring_mode 1 "
+        "or 2\"}");
   }
   return httpd_resp_sendstr(req, "{\"ok\":true}");
 }
