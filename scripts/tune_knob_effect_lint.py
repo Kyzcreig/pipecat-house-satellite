@@ -116,11 +116,13 @@ def match_brace(text: str, open_pos: int) -> int:
     raise ValueError("unbalanced braces")
 
 
+RECORD = re.compile(r"\b(?:struct|class)\s+\w+\s*$")  # head of `struct X {`
 SIG = re.compile(r"([A-Za-z_]\w*)\s*\((?:[^()]|\([^()]*\))*\)\s*(?:const\s*)?(?:noexcept\s*)?$")
 
 
 def functions(text: str) -> dict[str, list[str]]:
-    """Top-level function name -> list of bodies (static names may repeat across files)."""
+    """Function name -> list of bodies: top-level functions and the methods of top-level structs
+    and classes (static names may repeat across files)."""
     found: dict[str, list[str]] = {}
     pos, seg_start = 0, 0
     while pos < len(text):
@@ -135,6 +137,9 @@ def functions(text: str) -> dict[str, list[str]]:
             m = SIG.search(head.rstrip())
             if m and m.group(1) not in KEYWORDS:
                 found.setdefault(m.group(1), []).append(text[pos + 1 : end])
+            elif RECORD.search(head.rstrip()):
+                for name, bodies in functions(text[pos + 1 : end]).items():
+                    found.setdefault(name, []).extend(bodies)
             pos = end + 1
             seg_start = pos
             continue
@@ -274,7 +279,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("-v", "--verbose", action="store_true", help="print the evidence for every knob")
     args = ap.parse_args(argv)
     src_dir = Path(args.repo) / "xiao-esp32-s3" / "src"
-    files = sorted(list(src_dir.glob("*.cpp")) + list(src_dir.glob("*.c")))
+    files = sorted(f for ext in ("*.cpp", "*.c", "*.h") for f in src_dir.glob(ext))
     if not files:
         print(f"tune-knob-effect-lint: no firmware sources under {src_dir}", file=sys.stderr)
         return 2

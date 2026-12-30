@@ -339,6 +339,7 @@ static void running_partition_sha(char *sha_hex, size_t sha_hex_len) {
 }
 
 static void reboot_task(void *arg) {
+  pipecat_led_ring_release();
   vTaskDelay(pdMS_TO_TICKS(OTA_REBOOT_DELAY_MS));
   ESP_LOGI(LOG_TAG, "Rebooting into OTA image");
   esp_restart();
@@ -577,6 +578,8 @@ static esp_err_t ota_rollback_handler(httpd_req_t *req) {
   httpd_resp_set_type(req, "application/json");
   esp_err_t ret = httpd_resp_sendstr(req, "{\"status\":\"rollback_pending\"}");
   ESP_LOGW(LOG_TAG, "Manual OTA rollback requested");
+  pipecat_led_ring_release();
+  vTaskDelay(pdMS_TO_TICKS(150));
   esp_ota_mark_app_invalid_rollback_and_reboot();
   return ret;
 }
@@ -1579,6 +1582,23 @@ static esp_err_t playback_stats_handler(httpd_req_t *req) {
   return ret;
 }
 
+// GET /led/diag: ring write, read-back and bus counters plus the last 32
+// events (t_c3651519, led_ring.h). Memory only: no bus traffic.
+static esp_err_t led_diag_handler(httpd_req_t *req) {
+  httpd_resp_set_type(req, "application/json");
+  char *body = static_cast<char *>(heap_caps_malloc(
+      PIPECAT_LED_DIAG_CAPACITY, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  if (body == nullptr ||
+      !pipecat_led_diag_json(body, PIPECAT_LED_DIAG_CAPACITY)) {
+    free(body);
+    httpd_resp_set_status(req, "500 Internal Server Error");
+    return httpd_resp_sendstr(req, "{\"error\":\"led diag did not render\"}");
+  }
+  esp_err_t sent = httpd_resp_sendstr(req, body);
+  free(body);
+  return sent;
+}
+
 void pipecat_init_ota_server() {
   httpd_config_t config = HTTPD_DEFAULT_CONFIG();
   config.server_port = OTA_HTTP_PORT;
@@ -1593,6 +1613,7 @@ void pipecat_init_ota_server() {
   config.max_uri_handlers += 1;  // POST /webrtc/redial (webrtc.cpp)
 #endif
   config.max_uri_handlers += 3;  // GET/POST/DELETE /hub/url (t_056748fb)
+  config.max_uri_handlers += 1;  // GET /led/diag (t_c3651519)
 #if PIPECAT_XVF_ROUTE_CAL
   config.max_uri_handlers += 2;  // GET/POST /xvf/route (t_3565803e)
 #endif
@@ -1723,6 +1744,13 @@ void pipecat_init_ota_server() {
   ESP_ERROR_CHECK(httpd_register_uri_handler(g_ota_server, &hub_url_get));
   ESP_ERROR_CHECK(httpd_register_uri_handler(g_ota_server, &hub_url_post));
   ESP_ERROR_CHECK(httpd_register_uri_handler(g_ota_server, &hub_url_delete));
+  httpd_uri_t led_diag_uri = {
+      .uri = "/led/diag",
+      .method = HTTP_GET,
+      .handler = led_diag_handler,
+      .user_ctx = NULL,
+  };
+  ESP_ERROR_CHECK(httpd_register_uri_handler(g_ota_server, &led_diag_uri));
 #if PIPECAT_REDIAL
   ESP_ERROR_CHECK(pipecat_webrtc_register_http(g_ota_server));
 #endif
