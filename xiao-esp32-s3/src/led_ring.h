@@ -36,14 +36,23 @@ enum class LedEvent : uint8_t {
   PEER_DOWN,
   HEAP_LOW,  // got = new internal-heap low, bytes
   MODE,      // got = led_ring_mode
-  INJECTED,  // a = LedInject: a test fault, not a finding
+  STATE,     // the ring changed state: a = LedCause, want = from, got = to
+};
+
+// Who picked the ring state in a STATE event (states: PIPECAT_LED_STATE_*,
+// main.h). Everything but HUB is the board's own choice.
+enum class LedCause : uint8_t {
+  NO_PEER = 0,   // no hub connection: dark
+  HUB = 1,       // the hub's phase (30 s; conversation: until replaced)
+  PLAYING = 2,   // sound is playing: green, with no word from the hub
+  NO_PHASE = 3,  // connected, no phase or an expired one: idle
 };
 
 static inline const char *led_event_name(LedEvent kind) {
   static const char *const names[] = {
       "bus_error",  "bad_read",    "bad_write", "effect_lost",
       "power_lost", "power_retry", "wifi_drop", "peer_up",
-      "peer_down",  "heap_low",    "mode",      "injected"};
+      "peer_down",  "heap_low",    "mode",      "state"};
   return names[static_cast<int>(kind)];
 }
 
@@ -97,24 +106,13 @@ struct LedEventLog {
   X(bus_timeouts)   /* bus busy too long */                          \
   X(read_waits)     /* chip answered "wait" or "retry" */            \
   X(read_gave_up)   /* still waiting after the last retry */         \
-  X(read_refused)   /* chip answered with an error status */         \
-  X(injected)       /* test faults */
+  X(read_refused)   /* chip answered with an error status */
 
 struct LedRingCounters {
 #define X(name) std::atomic<uint32_t> name{0};
   LED_RING_COUNTERS(X)
 #undef X
 };
-
-// One-shot test faults (POST /led/diag?inject=...), done to the real chip so
-// the bench can prove each counter moves.
-enum class LedInject : uint8_t { NONE, WRITE, EFFECT, POWER };
-
-// Mode 0 never looks at the chip's mode or power pin, so nothing would undo
-// those faults: they are refused there.
-static inline bool led_inject_allowed(uint8_t mode, LedInject what) {
-  return mode != 0 || what == LedInject::WRITE;
-}
 
 // Io: bool write_ring(const uint32_t *), bool read_ring(uint32_t *),
 //     bool read_effect(uint8_t *), bool write_effect(uint8_t),
@@ -127,15 +125,11 @@ class LedRing {
 
   // One LED frame. Returns true when verify() is due: call it ~20 ms later,
   // because the power pin reads back its OLD level right after a write.
-  bool step(uint8_t mode, const uint32_t *rgb, uint32_t now_ms,
-            LedInject inject = LedInject::NONE) {
+  bool step(uint8_t mode, const uint32_t *rgb, uint32_t now_ms) {
     if (mode != mode_) {
       mode_ = mode;
       valid_ = false;
       io_.event(LedEvent::MODE, 0, 0, mode);
-    }
-    if (inject != LedInject::NONE) {
-      do_inject(inject);
     }
     bool dark = true;
     for (int i = 0; i < LED_RING_LEDS; i++) {
@@ -161,12 +155,7 @@ class LedRing {
       return power_pending_;
     }
 
-    uint32_t out[LED_RING_LEDS];
-    memcpy(out, rgb, sizeof(out));
-    if (inject == LedInject::WRITE) {
-      out[0] ^= 0x000010;
-    }
-    if (!io_.write_ring(out)) {
+    if (!io_.write_ring(rgb)) {
       n_.frames_failed++;
       valid_ = false;  // the next step sends it again
       return power_pending_;
@@ -270,21 +259,6 @@ class LedRing {
     n_.bad_writes++;
     io_.event(LedEvent::BAD_WRITE, still, sent_[still], again[still]);
     valid_ = false;
-  }
-
-  void do_inject(LedInject what) {
-    if (!led_inject_allowed(mode_, what)) {
-      return;  // the mode changed after the request was accepted
-    }
-    n_.injected++;
-    io_.event(LedEvent::INJECTED, static_cast<uint8_t>(what), 0, 0);
-    if (what == LedInject::EFFECT) {
-      io_.write_effect(0);
-    } else if (what == LedInject::POWER && power_known_) {
-      io_.write_power(!power_want_);
-    } else if (what == LedInject::WRITE) {
-      valid_ = false;  // a settled ring would not send at all
-    }
   }
 
   Io &io_;

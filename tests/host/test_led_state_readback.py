@@ -13,6 +13,8 @@ led_state back through the same reader /xvf/read uses. Pins:
   * local playback with no server phase           -> speaking (4)
   * an expired phase falls back like the ring does (idle -> 1, knob 1 -> 0)
   * the code agrees with the ring: 0 <=> the frame is all zero
+  * every change of state, and nothing else, records one /led/diag "state" event
+    with from, to and who picked it (t_eebe8efb)
   * name lookup is case-insensitive, max_values 0 is refused
 Plus source contracts: the codes in main.h are the documented names; led_state
 is not a tune param (POST /xvf/tune answers 404); the boot splash writes BOOT
@@ -110,6 +112,13 @@ static int64_t g_now_us = 1000000;
 static int64_t esp_timer_get_time() { return g_now_us; }
 static uint32_t g_ring[12];
 static void led_ring_submit(const uint32_t rgb[12]) { memcpy(g_ring, rgb, sizeof g_ring); }
+#include "led_ring.h"
+static LedEventRow g_event;
+static int g_events = 0;
+static void ring_event(LedEvent kind, uint8_t a, uint32_t want, uint32_t got) {
+  g_event = {0, want, got, 1, kind, a};
+  g_events++;
+}
 static int g_xvf_reads = 0;
 static esp_err_t xvf_read_floats(uint8_t, uint8_t, float *, size_t) { g_xvf_reads++; return ESP_OK; }
 static esp_err_t xvf_read_bytes(uint8_t, uint8_t, uint8_t *, size_t) { g_xvf_reads++; return ESP_OK; }
@@ -139,39 +148,54 @@ static int read_after(int phase, uint32_t age_ms, bool playing, bool connected, 
   return (int)v[0];
 }
 
-struct Case { const char *name; int phase; uint32_t age; bool playing; bool conn; int knob; int want; };
+struct Case { const char *name; int phase; uint32_t age; bool playing; bool conn; int knob; int want; LedCause cause; };
 
 int main() {
   g_now_us = 100LL * 1000 * 1000;
   const uint32_t OLD = LED_PHASE_TTL_MS + 5;
+  int causes_seen = 0;
   const Case cases[] = {
-    {"disconnected knob0", PHASE_NONE, 0, false, false, 0, PIPECAT_LED_STATE_OFF},
-    {"disconnected knob1", PHASE_NONE, 0, false, false, 1, PIPECAT_LED_STATE_OFF},
-    {"server idle knob0", PHASE_IDLE, 0, false, true, 0, PIPECAT_LED_STATE_IDLE},
-    {"no-phase idle knob0", PHASE_NONE, 0, false, true, 0, PIPECAT_LED_STATE_IDLE},
-    {"server idle knob1", PHASE_IDLE, 0, false, true, 1, PIPECAT_LED_STATE_OFF},
-    {"no-phase idle knob1", PHASE_NONE, 0, false, true, 1, PIPECAT_LED_STATE_OFF},
-    {"expired thinking knob0", PHASE_THINKING, OLD, false, true, 0, PIPECAT_LED_STATE_IDLE},
-    {"expired thinking knob1", PHASE_THINKING, OLD, false, true, 1, PIPECAT_LED_STATE_OFF},
-    {"waiting knob1", PHASE_WAITING, 0, false, true, 1, PIPECAT_LED_STATE_WAITING},
-    {"thinking knob1", PHASE_THINKING, 0, false, true, 1, PIPECAT_LED_STATE_THINKING},
-    {"speaking knob1", PHASE_SPEAKING, 0, false, true, 1, PIPECAT_LED_STATE_SPEAKING},
-    {"conversation knob1", PHASE_CONVERSATION, 0, false, true, 1, PIPECAT_LED_STATE_CONVERSATION},
-    {"waiting knob0", PHASE_WAITING, 0, false, true, 0, PIPECAT_LED_STATE_WAITING},
-    {"thinking knob0", PHASE_THINKING, 0, false, true, 0, PIPECAT_LED_STATE_THINKING},
-    {"speaking knob0", PHASE_SPEAKING, 0, false, true, 0, PIPECAT_LED_STATE_SPEAKING},
-    {"conversation knob0", PHASE_CONVERSATION, 0, false, true, 0, PIPECAT_LED_STATE_CONVERSATION},
-    {"local playback no phase knob1", PHASE_NONE, 0, true, true, 1, PIPECAT_LED_STATE_SPEAKING},
+    {"disconnected knob0", PHASE_NONE, 0, false, false, 0, PIPECAT_LED_STATE_OFF, LedCause::NO_PEER},
+    {"disconnected knob1", PHASE_NONE, 0, false, false, 1, PIPECAT_LED_STATE_OFF, LedCause::NO_PEER},
+    {"server idle knob0", PHASE_IDLE, 0, false, true, 0, PIPECAT_LED_STATE_IDLE, LedCause::HUB},
+    {"no-phase idle knob0", PHASE_NONE, 0, false, true, 0, PIPECAT_LED_STATE_IDLE, LedCause::NO_PHASE},
+    {"server idle knob1", PHASE_IDLE, 0, false, true, 1, PIPECAT_LED_STATE_OFF, LedCause::HUB},
+    {"no-phase idle knob1", PHASE_NONE, 0, false, true, 1, PIPECAT_LED_STATE_OFF, LedCause::NO_PHASE},
+    {"expired thinking knob0", PHASE_THINKING, OLD, false, true, 0, PIPECAT_LED_STATE_IDLE, LedCause::NO_PHASE},
+    {"expired thinking knob1", PHASE_THINKING, OLD, false, true, 1, PIPECAT_LED_STATE_OFF, LedCause::NO_PHASE},
+    {"waiting knob1", PHASE_WAITING, 0, false, true, 1, PIPECAT_LED_STATE_WAITING, LedCause::HUB},
+    {"thinking knob1", PHASE_THINKING, 0, false, true, 1, PIPECAT_LED_STATE_THINKING, LedCause::HUB},
+    {"speaking knob1", PHASE_SPEAKING, 0, false, true, 1, PIPECAT_LED_STATE_SPEAKING, LedCause::HUB},
+    {"conversation knob1", PHASE_CONVERSATION, 0, false, true, 1, PIPECAT_LED_STATE_CONVERSATION, LedCause::HUB},
+    {"waiting knob0", PHASE_WAITING, 0, false, true, 0, PIPECAT_LED_STATE_WAITING, LedCause::HUB},
+    {"thinking knob0", PHASE_THINKING, 0, false, true, 0, PIPECAT_LED_STATE_THINKING, LedCause::HUB},
+    {"speaking knob0", PHASE_SPEAKING, 0, false, true, 0, PIPECAT_LED_STATE_SPEAKING, LedCause::HUB},
+    {"conversation knob0", PHASE_CONVERSATION, 0, false, true, 0, PIPECAT_LED_STATE_CONVERSATION, LedCause::HUB},
+    {"reply in conversation mode", PHASE_CONVERSATION, 0, true, true, 1, PIPECAT_LED_STATE_SPEAKING, LedCause::PLAYING},
+    {"peer lost mid-reply", PHASE_SPEAKING, 0, true, false, 1, PIPECAT_LED_STATE_OFF, LedCause::NO_PEER},
+    {"local playback no phase knob1", PHASE_NONE, 0, true, true, 1, PIPECAT_LED_STATE_SPEAKING, LedCause::PLAYING},
+    {"playback after an expired phase", PHASE_IDLE, OLD, true, true, 1, PIPECAT_LED_STATE_SPEAKING, LedCause::PLAYING},
   };
   for (const Case &c : cases) {
     bool dark = false;
+    const int was = s_led_state.load();
+    g_events = 0;
     int got = read_after(c.phase, c.age, c.playing, c.conn, c.knob, &dark);
     char msg[160];
     snprintf(msg, sizeof msg, "%s: led_state=%d want %d", c.name, got, c.want);
     CHECK(got == c.want, msg);
     snprintf(msg, sizeof msg, "%s: ring dark=%d but led_state=%d (readback disagrees with the ring)", c.name, dark, got);
     CHECK(dark == (got == PIPECAT_LED_STATE_OFF), msg);
+    // One /led/diag state event per change, none without one (3 steps ran).
+    snprintf(msg, sizeof msg, "%s: %d state event(s) for %d -> %d", c.name, g_events, was, got);
+    CHECK(g_events == (was != got), msg);
+    if (g_events) {
+      snprintf(msg, sizeof msg, "%s: state event a=%d want=%d got=%d", c.name, g_event.a, (int)g_event.want, (int)g_event.got);
+      CHECK(g_event.kind == LedEvent::STATE && g_event.a == (int)c.cause && (int)g_event.want == was && (int)g_event.got == got, msg);
+      causes_seen |= 1 << g_event.a;
+    }
   }
+  CHECK(causes_seen == 0xF, "not every cause was seen in an event");
   // The timeline order the bench check expects, one step at a time.
   {
     const int seq[] = {PHASE_IDLE, PHASE_WAITING, PHASE_THINKING, PHASE_SPEAKING, PHASE_IDLE};

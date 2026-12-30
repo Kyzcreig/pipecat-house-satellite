@@ -126,9 +126,6 @@ extern uint8_t pipecat_led_state();
 // or it did not fit.
 #define PIPECAT_LED_DIAG_CAPACITY 6144
 extern bool pipecat_led_diag_json(char *out, size_t capacity);
-// One test fault ("write" | "effect" | "power"). false = unknown name, or
-// effect/power in led_ring_mode 0.
-extern bool pipecat_led_inject(const char *what);
 // Call >= 100 ms before a reboot: an image without led_ring_mode never powers
 // the ring back on.
 extern void pipecat_led_ring_release();

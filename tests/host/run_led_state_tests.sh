@@ -7,7 +7,7 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/xiao-esp32-s3/src"
-cp "$REPO/xiao-esp32-s3/src/"{led_phase.h,main.h,media.cpp} "$WORK/xiao-esp32-s3/src/"
+cp "$REPO/xiao-esp32-s3/src/"{led_phase.h,led_ring.h,main.h,media.cpp} "$WORK/xiao-esp32-s3/src/"
 T="$REPO/tests/host/test_led_state_readback.py"
 M="$WORK/xiao-esp32-s3/src/media.cpp"
 
@@ -40,5 +40,11 @@ perl -0pi -e 's/(    \{"led_idle_off", 0, 0, TuneTarget::LED_IDLE_OFF)/    {"led
 check "led_state made writable through the tune table"
 perl -0pi -e 's/    s_led_state\.store\(PIPECAT_LED_STATE_BOOT\);\n//' "$M"
 check "boot splash not reported"
+perl -0pi -e 's/  if \(s_led_state\.load\(\) != was\) \{/  if (false) {/' "$M"
+check "a change of state leaves no event"
+perl -0pi -e 's/  if \(s_led_state\.load\(\) != was\) \{/  if (true) {/' "$M"
+check "an event on every frame"
+perl -0pi -e 's/phase == PHASE_SPEAKING && g_server_phase == PHASE_CONVERSATION/false/' "$M"
+check "green the board picked in conversation mode blamed on the hub"
 
 exit "$fails"

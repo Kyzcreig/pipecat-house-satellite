@@ -68,6 +68,8 @@ static int64_t g_now_us = 1000000;
 static int64_t esp_timer_get_time() { return g_now_us; }
 static uint32_t g_ring[12];
 static void led_ring_submit(const uint32_t rgb[12]) { memcpy(g_ring, rgb, sizeof g_ring); }
+#include "led_ring.h"
+static void ring_event(LedEvent, uint8_t, uint32_t, uint32_t) {}
 static esp_err_t xvf_read_floats(uint8_t, uint8_t, float *, size_t) { return ESP_OK; }
 static int azimuth_to_led(float) { return 0; }
 

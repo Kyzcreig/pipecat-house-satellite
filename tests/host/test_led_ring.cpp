@@ -87,9 +87,9 @@ struct Rig {
     for (auto &f : frame)
       f = c;
   }
-  void run(int steps, LedInject inject = LedInject::NONE) {
+  void run(int steps) {
     for (int i = 0; i < steps; i++) {
-      bool due = ring.step(mode, frame, now, i == 0 ? inject : LedInject::NONE);
+      bool due = ring.step(mode, frame, now);
       chip.power = chip.power_next;
       if (due)
         ring.verify();
@@ -244,26 +244,12 @@ static void leaving_mode2_powers_the_ring() {
   }
 }
 
-static void injected_faults_move_their_counter() {
-  Rig r(0);
-  r.run(10);
-  r.run(3, LedInject::WRITE);
-  CHECK(r.n.injected == 1 && r.n.bad_writes == 1 && r.chip.held[0] == 0);
-  r.run(3, LedInject::POWER);  // mode 0 could not repair it, so it is refused
-  CHECK(r.n.injected == 1 && r.chip.power);
-  // the HTTP handler asks the same rule, so it never says ok to a dropped fault
-  for (auto what : {LedInject::EFFECT, LedInject::POWER})
-    CHECK(!led_inject_allowed(0, what) && led_inject_allowed(1, what) &&
-          led_inject_allowed(2, what));
-  CHECK(led_inject_allowed(0, LedInject::WRITE));
-  r.mode = 2;
+static void a_power_pin_that_moved_is_put_back() {
+  Rig r(2);
   r.run(100);
-  r.run(30, LedInject::WRITE);
-  CHECK(r.n.injected == 2 && r.n.bad_writes == 2 && r.chip.held[0] == 0);
+  CHECK(!r.chip.power);
+  r.chip.power = r.chip.power_next = true;
   r.run(100);
-  r.run(100, LedInject::EFFECT);
-  CHECK(r.n.effect_lost == 1 && r.chip.effect == 5);
-  r.run(100, LedInject::POWER);
   CHECK(r.n.power_lost == 1 && !r.chip.power);
 }
 
@@ -275,6 +261,11 @@ static void the_event_log_merges_a_storm_and_keeps_32() {
         log.rows[0].ms == 1000 + 999 * 50);
   for (int i = 0; i < 100; i++)
     log.add(LedEvent::HEAP_LOW, 0, 0, i, 90000 + i);
+  // green on, dark, green on: three rows, never one
+  LedEventLog flips = {};
+  for (int i = 0; i < 3; i++)
+    flips.add(LedEvent::STATE, 2, i % 2 ? 4 : 0, i % 2 ? 0 : 4, 1000 + i * 50);
+  CHECK(flips.total == 3);
   LedRingCounters n;
   n.bad_writes = 4;
   std::vector<char> buf(6144);
@@ -323,7 +314,7 @@ int main() {
   RUN(mode2_cuts_power_only_when_settled_dark)
   RUN(a_lost_power_on_is_retried_until_it_reads_back)
   RUN(leaving_mode2_powers_the_ring)
-  RUN(injected_faults_move_their_counter)
+  RUN(a_power_pin_that_moved_is_put_back)
   RUN(the_event_log_merges_a_storm_and_keeps_32)
   if (fails == 0)
     printf("ok - led_ring: 11 scenarios\n");

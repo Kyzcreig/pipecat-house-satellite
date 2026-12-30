@@ -1599,23 +1599,6 @@ static esp_err_t led_diag_handler(httpd_req_t *req) {
   return sent;
 }
 
-// POST /led/diag?inject=write|effect|power: one test fault on the real chip.
-static esp_err_t led_inject_handler(httpd_req_t *req) {
-  char query[32] = {0};
-  char what[8] = {0};
-  httpd_resp_set_type(req, "application/json");
-  if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK ||
-      httpd_query_key_value(query, "inject", what, sizeof(what)) != ESP_OK ||
-      !pipecat_led_inject(what)) {
-    httpd_resp_set_status(req, "400 Bad Request");
-    return httpd_resp_sendstr(
-        req,
-        "{\"error\":\"need ?inject=write, or effect|power in led_ring_mode 1 "
-        "or 2\"}");
-  }
-  return httpd_resp_sendstr(req, "{\"ok\":true}");
-}
-
 void pipecat_init_ota_server() {
   httpd_config_t config = HTTPD_DEFAULT_CONFIG();
   config.server_port = OTA_HTTP_PORT;
@@ -1630,7 +1613,7 @@ void pipecat_init_ota_server() {
   config.max_uri_handlers += 1;  // POST /webrtc/redial (webrtc.cpp)
 #endif
   config.max_uri_handlers += 3;  // GET/POST/DELETE /hub/url (t_056748fb)
-  config.max_uri_handlers += 2;  // GET/POST /led/diag (t_c3651519)
+  config.max_uri_handlers += 1;  // GET /led/diag (t_c3651519)
 #if PIPECAT_XVF_ROUTE_CAL
   config.max_uri_handlers += 2;  // GET/POST /xvf/route (t_3565803e)
 #endif
@@ -1767,14 +1750,7 @@ void pipecat_init_ota_server() {
       .handler = led_diag_handler,
       .user_ctx = NULL,
   };
-  httpd_uri_t led_inject_uri = {
-      .uri = "/led/diag",
-      .method = HTTP_POST,
-      .handler = led_inject_handler,
-      .user_ctx = NULL,
-  };
   ESP_ERROR_CHECK(httpd_register_uri_handler(g_ota_server, &led_diag_uri));
-  ESP_ERROR_CHECK(httpd_register_uri_handler(g_ota_server, &led_inject_uri));
 #if PIPECAT_REDIAL
   ESP_ERROR_CHECK(pipecat_webrtc_register_http(g_ota_server));
 #endif

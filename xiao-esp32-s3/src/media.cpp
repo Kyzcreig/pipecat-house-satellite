@@ -321,7 +321,6 @@ static std::atomic<uint8_t> s_led_ring_mode{0};
 static LedRingCounters s_ring_counters;
 static LedEventLog s_ring_events;
 static portMUX_TYPE s_ring_events_lock = portMUX_INITIALIZER_UNLOCKED;
-static std::atomic<LedInject> s_ring_inject{LedInject::NONE};
 
 static uint32_t uptime_ms() {
   return static_cast<uint32_t>(esp_timer_get_time() / 1000);
@@ -1835,8 +1834,7 @@ static LedRing<XvfRingIo> s_ring(s_ring_io, s_ring_counters);
 static bool s_ring_verify_due = false;  // LED task only
 
 static void led_ring_submit(const uint32_t rgb[XVF_LED_COUNT]) {
-  s_ring_verify_due = s_ring.step(s_led_ring_mode.load(), rgb, uptime_ms(),
-                                  s_ring_inject.exchange(LedInject::NONE));
+  s_ring_verify_due = s_ring.step(s_led_ring_mode.load(), rgb, uptime_ms());
 }
 
 // --- LED state machine (ported behavior from ESPHome respeaker_xvf3800)
@@ -3319,6 +3317,7 @@ static void pipecat_led_step() {
   static int led_beam = -1;            // target beam LED (-1 = none)
   static uint32_t beam_poll_tick = 0;  // throttles the (blocking) az read
   LedState st;
+  LedCause cause;  // for the state event only
 
   uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
   int phase =
@@ -3327,12 +3326,17 @@ static void pipecat_led_step() {
 
   if (!pipecat_webrtc_connected) {
     st = LED_OFF;
+    cause = LedCause::NO_PEER;
     led_beam = -1;
     // Conversation has no TTL; a lost peer ends it, so a reconnect does not
     // come back white unless the server says so again.
     int conv = PHASE_CONVERSATION;
     g_server_phase.compare_exchange_strong(conv, PHASE_NONE);
   } else if (phase != PHASE_NONE) {
+    // A reply in conversation mode shows green because sound is playing.
+    cause = phase == PHASE_SPEAKING && g_server_phase == PHASE_CONVERSATION
+                ? LedCause::PLAYING
+                : LedCause::HUB;
     switch (phase) {
       case PHASE_CONVERSATION:
         st = LED_CONVERSATION;
@@ -3368,9 +3372,11 @@ static void pipecat_led_step() {
     }
   } else if (is_playing) {
     st = LED_SPEAKING;
+    cause = LedCause::PLAYING;
     led_beam = -1;
   } else {
     st = LED_IDLE;
+    cause = LedCause::NO_PHASE;
     led_beam = -1;
   }
   // led_idle_off: the connected idle ring (server idle, or the TTL/no-phase
@@ -3379,7 +3385,12 @@ static void pipecat_led_step() {
     st = LED_OFF;
   }
   g_led_state = st;
+  const uint8_t was = s_led_state.load();
   s_led_state.store(led_state_code(st));
+  if (s_led_state.load() != was) {
+    ring_event(LedEvent::STATE, static_cast<uint8_t>(cause), was,
+               s_led_state.load());
+  }
   led_render(st, led_beam);
 #endif
 }
@@ -3453,24 +3464,6 @@ bool pipecat_led_diag_json(char *out, size_t capacity) {
                                      uptime_ms());
   free(log);
   return ok;
-}
-
-bool pipecat_led_inject(const char *what) {
-  LedInject inject;
-  if (strcmp(what, "write") == 0) {
-    inject = LedInject::WRITE;
-  } else if (strcmp(what, "effect") == 0) {
-    inject = LedInject::EFFECT;
-  } else if (strcmp(what, "power") == 0) {
-    inject = LedInject::POWER;
-  } else {
-    return false;
-  }
-  if (!led_inject_allowed(s_led_ring_mode.load(), inject)) {
-    return false;
-  }
-  s_ring_inject.store(inject);
-  return true;
 }
 
 // RAM only: the LED task powers the ring on its next step.
